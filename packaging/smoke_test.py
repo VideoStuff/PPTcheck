@@ -4,9 +4,10 @@ Usage: python packaging/smoke_test.py PATH_TO_PACKAGED_EXECUTABLE [--gui]
 
 1. Runs the app in --scan mode on tests/fixtures/sample_deck.pptx and checks
    the results, including video metrics (proves MediaInfo was bundled).
-2. With --gui: opens the real app window, analyses the same deck through the
+2. Runs --diff on the deck against itself (Deck Diff must report no changes).
+3. With --gui: opens the real app window, analyses the same deck through the
    interface (choose -> analyse -> detail view), and checks what the window
-   showed, and creates the PDF report. A screenshot is saved to smoke/gui.png
+   showed (including the Deck Diff section), and creates the PDF report. A screenshot is saved to smoke/gui.png
    and the PDF to smoke/gui.pdf.
 """
 import json
@@ -48,6 +49,12 @@ check("transitions", {t["type"] for t in report["transitions"]} == {"Morph", "Fa
 check("slido add-in", "Slido" in report["summary"]["addins"])
 check("fonts", "Gotham Rounded" in report["summary"]["fonts_to_install"])
 
+# Deck Diff in command-line mode: a deck compared with itself has no changes.
+diff_path = os.path.join(out_dir, "diff.json")
+subprocess.run([exe, "--diff", deck, deck, "--out", diff_path], check=True, timeout=300, env=env)
+diff = json.load(open(diff_path, encoding="utf-8"))
+check("deck diff: same file has no changes", diff["status"] == "identical" and diff["counts"]["slides_unchanged"] == 4)
+
 if gui:
     gui_path = os.path.join(out_dir, "gui.json")
     proc = subprocess.run([exe, "--gui-selftest", gui_path, "--selftest-file", deck], timeout=300, env=env)
@@ -58,6 +65,7 @@ if gui:
     check("window: one row in table", page.get("rows") == 1)
     check("window: video metrics shown", "00:00:05" in page.get("detail", ""))
     check("window: fonts section shown", "Gotham Rounded" in page.get("detail", ""))
+    check("window: Deck Diff shown (first scan)", "First scan of this deck" in page.get("detail", ""))
     check("window: video engine ready", "video metrics" in page.get("engine", ""))
     pdf_path = os.path.splitext(gui_path)[0] + ".pdf"
     pdf_ok = os.path.exists(pdf_path) and open(pdf_path, "rb").read(5) == b"%PDF-" and os.path.getsize(pdf_path) > 5000

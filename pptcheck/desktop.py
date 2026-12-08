@@ -22,7 +22,9 @@ import webbrowser
 
 from . import __version__
 from .analyzer import analyze_pptx
+from .diff import diff_reports, snapshot
 from .files import expand_paths, is_presentation
+from .history import History
 from .media import engine_name, media_available
 from .paths import resource_dir
 from .report_pdf import build_pdf
@@ -59,8 +61,9 @@ class Api:
     """Public methods are callable from JavaScript. Names starting with "_"
     are hidden from the page by pywebview."""
 
-    def __init__(self, selftest_out: str | None = None):
+    def __init__(self, selftest_out: str | None = None, history_dir: str | None = None):
         self._window = None
+        self._history = History(history_dir)
         self._selftest_out = selftest_out
         self._selftest_result: dict | None = None
         self._selftest_event = threading.Event()
@@ -91,10 +94,50 @@ class Api:
         try:
             if not os.path.isfile(path) or not is_presentation(path):
                 return {"bridge_error": f"Not a PowerPoint file: {path}"}
-            return analyze_pptx(path, display_name=display_name or os.path.basename(path),
-                                source_dir=os.path.dirname(path))
+            report = analyze_pptx(path, display_name=display_name or os.path.basename(path),
+                                  source_dir=os.path.dirname(path))
         except Exception as exc:  # report, don't crash the window
             return {"bridge_error": f"{type(exc).__name__}: {exc}"}
+        report["deck_diff"] = self._deck_diff(report, path)
+        return report
+
+    # -- Deck Diff (what changed since the last scan) -------------------------------
+    def _deck_diff(self, report: dict, path: str) -> dict | None:
+        """Compare with the last scan of the same deck, then remember this scan."""
+        if report.get("error"):
+            return None
+        if not self._history.enabled():
+            return {"disabled": True}
+        try:
+            snap = snapshot(report, path)
+            return self._history.compare_and_record(snap) if snap else None
+        except Exception as exc:  # history is a convenience; never break a scan
+            return {"error": f"{type(exc).__name__}: {exc}"}
+
+    def history_info(self) -> dict:
+        return self._history.info()
+
+    def set_history_enabled(self, on: bool) -> dict:
+        self._history.set_enabled(bool(on))
+        return self._history.info()
+
+    def clear_history(self) -> dict:
+        deleted = self._history.clear()
+        return {**self._history.info(), "deleted": deleted}
+
+    def history_versions(self, report: dict, path: str | None = None) -> list[dict]:
+        """Earlier scans of this deck, for the "Compare with" menu."""
+        snap = snapshot(report, path)
+        return self._history.versions(snap) if snap else []
+
+    def compare_with_history(self, entry_id: str, report: dict, path: str | None = None) -> dict:
+        snap = snapshot(report, path)
+        result = self._history.compare_with(entry_id, snap) if snap else None
+        return result or {"error": "That earlier scan is no longer in the scan history."}
+
+    def compare_reports(self, old_report: dict, new_report: dict) -> dict:
+        """Compare two presentations that are both in the list."""
+        return diff_reports(old_report, new_report) or {"error": "One of the files could not be read."}
 
     # -- exporting -------------------------------------------------------------
     def export_pdf(self, reports: list[dict], suggested_name: str = "PPTcheck report.pdf") -> dict:
@@ -230,7 +273,8 @@ def run(selftest_out: str | None = None, selftest_file: str | None = None) -> in
     import webview
     from webview.dom import DOMEventHandler
 
-    api = Api(selftest_out)
+    # The build's self-test uses an empty, throw-away scan history.
+    api = Api(selftest_out, history_dir=tempfile.mkdtemp(prefix="pptcheck-history-") if selftest_out else None)
     window = webview.create_window(
         WINDOW_TITLE, html=build_page_html(), js_api=api,
         width=1280, height=860, min_size=(820, 560), text_select=True,

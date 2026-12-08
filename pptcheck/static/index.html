@@ -14,7 +14,8 @@
   <div class="tagline">Technical audit for PowerPoint files — videos, transitions, animations, add-ins &amp; fonts</div>
   <div id="engineStatus" class="pill">Starting…</div>
 </header>
-<div class="privacy">🔒 Works entirely on this computer. Files are read directly from your disk and are never uploaded or sent anywhere.</div>
+<div class="privacy">🔒 Works entirely on this computer. Files are read directly from your disk and are never uploaded or sent anywhere.
+  Deck Diff keeps a short summary of each scan (slide text and checksums, never the file) on this computer only.</div>
 <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
 <main>
@@ -26,6 +27,12 @@
         <button class="btn primary" id="pickFiles" type="button">Choose files…</button>
         <button class="btn" id="pickFolder" type="button">Choose folder…</button>
         <label class="check"><input type="checkbox" id="recursive" checked> Include subfolders</label>
+      </div>
+      <div class="dz-actions history-row">
+        <label class="check" title="Remember each scan so the next version of the same deck shows what changed: slides, videos and fonts.">
+          <input type="checkbox" id="historyOn" checked> Deck Diff: show what changed since the last scan</label>
+        <span id="historyCount" class="muted small-text"></span>
+        <button class="btn small" id="forgetHistory" type="button">Forget scan history</button>
       </div>
     </div>
     <div id="progress" class="progress hidden" aria-live="polite">
@@ -51,12 +58,14 @@
       <label>Videos <select id="filterVideos"><option value="">Any</option><option value="yes">Has videos</option><option value="no">No videos</option></select></label>
       <label>Transitions <select id="filterTrans"><option value="">Any</option><option value="yes">Yes</option><option value="no">No</option></select></label>
       <label>Add-ins <select id="filterAddins"><option value="">Any</option><option value="yes">Detected</option><option value="no">None</option></select></label>
+      <label>Changes <select id="filterChanges"><option value="">Any</option><option value="changed">Changed since last scan</option><option value="same">No changes</option><option value="first">First scan</option></select></label>
       <label>Fonts <select id="filterFonts"><option value="">Any</option><option value="yes">Need installing</option><option value="no">All standard</option></select></label>
     </div>
     <div class="table-wrap">
       <table id="summaryTable" class="data">
         <thead><tr>
           <th data-sort="file_name">File name</th>
+          <th data-sort="changes">Changes since last scan</th>
           <th data-sort="slide_count" class="num">Slides</th>
           <th data-sort="slide_size">Slide size</th>
           <th data-sort="hidden_slide_count" class="num">Hidden</th>

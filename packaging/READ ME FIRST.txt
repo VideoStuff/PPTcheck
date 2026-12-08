@@ -19,12 +19,23 @@ PPTcheck opens in its own window. Drag .pptx files or whole folders onto the
 window, or use "Choose files..." / "Choose folder...". Close the window when
 you're done.
 
+DECK DIFF: WHAT CHANGED IN THE NEW VERSION
+------------------------------------------
+When a speaker hands over a new version of a deck (any file name, e.g.
+"v2_FINAL_actualFINAL.pptx"), just scan it. PPTcheck compares it with the last
+scan of the same deck and shows which slides, videos and fonts changed, plus a
+"Check before the show" list. Click the deck's row to see the details.
+
 PRIVACY
 -------
 PPTcheck reads your presentations directly from your disk. Nothing is uploaded,
 and the app doesn't send your files anywhere. The only time it uses the
 internet is if you click a font "Download" or "Search" link, which opens your
 normal web browser.
+
+For Deck Diff, PPTcheck keeps a short summary of each scan (slide text and
+checksums, never the presentation itself) on this computer only. Click
+"Forget scan history" in the window to delete it.
 
 FIRST-TIME SECURITY WARNINGS
 ----------------------------

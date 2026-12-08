@@ -18,6 +18,8 @@ Key parts that are inspected:
 from __future__ import annotations
 
 import datetime as _dt
+import hashlib
+import json
 import os
 import posixpath
 import re
@@ -174,6 +176,21 @@ def _slide_parts(pkg: Package) -> list[str]:
     return parts
 
 
+def _slide_ids(pkg: Package) -> dict[str, str]:
+    """PowerPoint's own ID for each slide part. It stays the same when slides are
+    edited, moved or the file is saved under a new name, which makes it the best
+    way to recognise "the same slide" in two versions of a deck."""
+    pres = pkg.xml("ppt/presentation.xml")
+    rels = pkg.rels("ppt/presentation.xml")
+    ids: dict[str, str] = {}
+    if pres is not None:
+        for sld in pres.iter(f"{{{NS['p']}}}sldId"):
+            rel = rels.get(sld.get(R_ID, ""))
+            if rel and sld.get("id"):
+                ids[rel["target"]] = sld.get("id")
+    return ids
+
+
 def _text_of(el) -> str:
     return "".join(t.text or "" for t in el.iter(f"{{{NS['a']}}}t"))
 
@@ -257,6 +274,141 @@ def _media_from_slide(pkg: Package, root, rels: dict) -> tuple[list[dict], int]:
         media_refs.append({"kind": kind, "rel": rel, "shape_name": None})
     return media_refs, images
 
+
+# --------------------------------------------------------------------------- #
+# Fingerprints for Deck Diff
+# --------------------------------------------------------------------------- #
+# Short checksums of each part of a slide. Two versions of a deck can then be
+# compared slide by slide ("text changed", "video replaced"...) without keeping
+# a copy of the presentation itself. See diff.py.
+
+MAX_SLIDE_TEXT = 6000            # characters of slide text kept for showing text changes
+GRAPHIC_PART_KINDS = {"chart", "diagramData", "diagramDrawing", "diagramLayout",
+                      "oleObject", "package", "control"}
+_VOLATILE_ATTRS = {R_EMBED, R_LINK, R_ID, f"{{{NS['r']}}}pict", f"{{{NS['r']}}}dm",
+                   f"{{{NS['r']}}}lo", f"{{{NS['r']}}}qs", f"{{{NS['r']}}}cs"}
+
+
+def _hash(*parts) -> str:
+    h = hashlib.sha1()
+    for part in parts:
+        h.update(part if isinstance(part, bytes) else str(part).encode("utf-8", "replace"))
+        h.update(b"\x00")
+    return h.hexdigest()[:16]
+
+
+def part_content_id(pkg: Package, part: str) -> str | None:
+    """Identify a file inside the .pptx by its checksum (CRC) and size, both of
+    which ZIP already stores, so nothing has to be read or decompressed."""
+    try:
+        info = pkg.zf.getinfo(part)
+    except KeyError:
+        return None
+    return f"{info.CRC:08x}-{info.file_size}"
+
+
+def package_content_id(pkg: Package) -> str:
+    """One ID for the whole file's contents (same content = same ID, whatever the file is called)."""
+    items = sorted((i.filename, i.CRC, i.file_size) for i in pkg.zf.infolist())
+    return _hash(*(f"{n}:{c}:{z}" for n, c, z in items))
+
+
+def _paragraphs(root) -> list[str]:
+    out: list[str] = []
+    total = 0
+    for para in root.iter(f"{{{NS['a']}}}p"):
+        text = re.sub(r"\s+", " ", _text_of(para)).strip()
+        if text:
+            out.append(text[:1000])
+            total += len(text)
+            if total > MAX_SLIDE_TEXT:
+                break
+    return out
+
+
+def _canonical(el) -> bytes:
+    """XML of an element with layout-only whitespace removed (so re-saving a file
+    in another program, which may add or drop line breaks, changes nothing)."""
+    copy = etree.fromstring(etree.tostring(el), _PARSER)
+    for node in copy.iter():
+        if node.text is not None and not node.text.strip() and _local(node) != "t":
+            node.text = None
+        if node.tail is not None and not node.tail.strip():
+            node.tail = None
+    return etree.tostring(copy, method="c14n", exclusive=True)
+
+
+def _slide_fingerprint(pkg: Package, root, rels: dict, layout_part: str | None,
+                       paragraphs: list[str], media_ids: list[str], trans: dict | None,
+                       notes: str, hidden: bool) -> dict:
+    p_ = NS["p"]
+    # Pictures (not video poster frames): checksums of the image files used.
+    media_pics = set()
+    for pic in root.iter(f"{{{p_}}}pic"):
+        nvpr = pic.find(f"{{{p_}}}nvPicPr/{{{p_}}}nvPr")
+        if nvpr is not None and any(_local(el) in ("videoFile", "quickTimeFile", "audioFile",
+                                                   "wavAudioFile", "audioCd", "media")
+                                    for el in nvpr.iter() if isinstance(el.tag, str)):
+            media_pics.add(pic)
+    images: list[str] = []
+    for blip in root.iter(f"{{{NS['a']}}}blip"):
+        if any(anc in media_pics for anc in blip.iterancestors(f"{{{p_}}}pic")):
+            continue
+        rel = rels.get(blip.get(R_EMBED) or blip.get(R_LINK) or "")
+        if rel:
+            images.append(rel["target"] if rel["external"] else (part_content_id(pkg, rel["target"]) or rel["target"]))
+    graphics = sorted(part_content_id(pkg, r["target"]) or r["target"]
+                      for r in rels.values() if r["kind"] in GRAPHIC_PART_KINDS and not r["external"])
+
+    timing = root.find(f"{{{p_}}}timing")
+    animation = _hash(_canonical(timing)) if timing is not None else None
+
+    # Everything else on the slide (positions, sizes, colours, shapes...), with the
+    # text, timings and internal link IDs taken out (those are compared separately,
+    # and link IDs get renumbered when PowerPoint saves, without anything changing).
+    design_root = etree.fromstring(etree.tostring(root), _PARSER)
+    for el in list(design_root.iter()):
+        if not isinstance(el.tag, str):
+            continue
+        ln = _local(el)
+        if ln in ("timing", "transition") and el.getparent() is not None:
+            parent = el.getparent()
+            parent.remove(el)
+            continue
+        if ln == "t":
+            el.text = None
+        elif el.text is not None and not el.text.strip():
+            el.text = None          # line breaks between tags (how the file was written)
+        if el.tail is not None and not el.tail.strip():
+            el.tail = None
+        for attr in list(el.attrib):
+            if attr in _VOLATILE_ATTRS:
+                del el.attrib[attr]
+    for alt in list(design_root.iter("{http://schemas.openxmlformats.org/markup-compatibility/2006}AlternateContent")):
+        if not len(alt.xpath(".//*[local-name()!='Choice' and local-name()!='Fallback']")) and alt.getparent() is not None:
+            alt.getparent().remove(alt)  # was only a wrapper around the (removed) transition
+    design = _hash(etree.tostring(design_root, method="c14n", exclusive=True))
+
+    layout_name = None
+    if layout_part:
+        lroot = pkg.xml(layout_part)
+        csld = lroot.find(f"{{{p_}}}cSld") if lroot is not None else None
+        layout_name = (csld.get("name") if csld is not None else None) or posixpath.basename(layout_part)
+
+    fp = {
+        "text": _hash(*paragraphs),
+        "images": sorted(images),
+        "media": sorted(media_ids),
+        "graphics": _hash(*graphics) if graphics else None,
+        "transition": _hash(json.dumps(trans, sort_keys=True)) if trans else None,
+        "animation": animation,
+        "notes": _hash(notes) if notes else None,
+        "hidden": hidden,
+        "layout": layout_name,
+        "design": design,
+    }
+    fp["content"] = _hash(json.dumps(fp, sort_keys=True))
+    return fp
 
 
 def _transition(root) -> dict | None:
@@ -577,6 +729,7 @@ def _analyze_package(pkg: Package, file_name: str, size: int, source_dir: str | 
     fonts = FontCollector()
     theme_cache: dict[str | None, dict[str, str]] = {}
     scanned_layouts: set[str] = set()
+    slide_ids = _slide_ids(pkg)
 
     for number, part in enumerate(slide_parts, start=1):
         root = pkg.xml(part)
@@ -686,9 +839,17 @@ def _analyze_package(pkg: Package, file_name: str, size: int, source_dir: str | 
         if anim["effects"] or anim["media_triggers"]:
             animations.append({"slide": number, **anim})
 
+        media_ids = []
+        for ref in media_refs:
+            rel = ref["rel"]
+            media_ids.append(rel["target"] if rel["external"]
+                             else (part_content_id(pkg, rel["target"]) or rel["target"]))
+        paragraphs = _paragraphs(root)
+
         slides.append({
             "number": number,
             "part": part,
+            "slide_id": slide_ids.get(part),
             "title": _slide_title(root),
             "hidden": hidden,
             "word_count": words,
@@ -704,6 +865,9 @@ def _analyze_package(pkg: Package, file_name: str, size: int, source_dir: str | 
             "ole_objects": ole_objects,
             "addins": sorted(slide_addins),
             "fonts": sorted(slide_fonts, key=str.lower),
+            "text": paragraphs,
+            "fingerprint": _slide_fingerprint(pkg, root, rels, layout_part, paragraphs, media_ids,
+                                              trans, notes, hidden),
         })
 
     # --- embedded fonts (File > Options > Save > Embed fonts) ---------------
@@ -825,6 +989,7 @@ def _analyze_package(pkg: Package, file_name: str, size: int, source_dir: str | 
         "file_name": file_name,
         "file_size_bytes": size,
         "file_size_mb": _mb(size),
+        "content_id": package_content_id(pkg),
         "slide_size": slide_size,
         "slide_count": slide_count,
         "hidden_slide_count": hidden_count,
@@ -856,11 +1021,13 @@ def _probe_group(pkg: Package, grp: dict, source_dir: str | None, warnings: list
         "format": ext.upper() if ext else None,
         "size_bytes": None,
         "size_mb": None,
+        "content_id": target if grp["external"] else None,
     }
     meta: dict[str, Any]
     if not grp["external"]:
         if pkg.has(target):
             entry["size_bytes"] = pkg.zf.getinfo(target).file_size
+            entry["content_id"] = part_content_id(pkg, target)
             meta = probe_zip_member(pkg.zf, target)
         else:
             meta = {"probe_error": f"Media part {target} missing from file"}

@@ -128,3 +128,25 @@ table.data .num { text-align: right; font-variant-numeric: tabular-nums; }
          padding: 10px 16px; box-shadow: 0 6px 24px rgba(0,0,0,.18); overflow-wrap: anywhere; }
 .toast.ok { border-color: var(--good); }
 .toast.bad { border-color: var(--bad); color: var(--bad); }
+
+/* Deck Diff */
+.history-row { margin-top: 12px; }
+.history-row .btn:disabled { display: none; }
+.deckdiff { border-left: 4px solid var(--accent); margin: 0 0 14px; }
+.diff-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+.diff-head h3 { margin: 14px 0 6px; }
+.diff-head select { max-width: 420px; }
+.deckdiff h4 { font-size: 13.5px; margin: 16px 0 6px; }
+.deckdiff ul { margin: 6px 0; padding-left: 20px; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+.chip { font-size: 12.5px; padding: 3px 10px; border-radius: 999px; background: var(--surface-2); color: var(--muted); }
+.chip b { font-size: 14px; }
+.chip.warn { background: var(--warn-bg); color: var(--warn); }
+.chip.yes { background: var(--good-bg); color: var(--good); }
+.chip.err { background: var(--bad-bg); color: var(--bad); }
+.chip.info { background: var(--info-bg); color: var(--info); }
+.okbox { background: var(--good-bg); color: var(--good); border-radius: 8px; padding: 8px 12px; margin: 8px 0; }
+.textdiff { font-size: 12px; margin-top: 2px; }
+.textdiff .del { color: var(--bad); text-decoration: line-through; text-decoration-color: rgba(180,35,24,.45); overflow-wrap: anywhere; }
+.textdiff .ins { color: var(--good); overflow-wrap: anywhere; }
+.warnbox ul { margin: 4px 0 0; padding-left: 18px; }
