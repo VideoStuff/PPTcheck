@@ -119,3 +119,45 @@ def build(out_dir: str) -> str:
 
 if __name__ == "__main__":
     print(build(sys.argv[1] if len(sys.argv) > 1 else "."))
+
+
+def build_revision(src: str, out_dir: str, name: str = "sample_deck v2_FINAL_actualFINAL.pptx") -> str:
+    """A "speaker's last-minute version" of the sample deck, for Deck Diff tests:
+
+    * slide 1: poll link text edited
+    * slide 2: the video is swapped for a different, 3-second clip
+    * slide 3: a line in a new non-standard font (Proxima Nova) added
+    * slide 4 (hidden backup) deleted
+    * a new "Q&A" slide added at the end
+    """
+    os.makedirs(out_dir, exist_ok=True)
+    tmp = tempfile.mkdtemp()
+    prs = Presentation(src)
+    s1, s2, s3, s4 = list(prs.slides)
+    body = s1.placeholders[1].text_frame.paragraphs[0]
+    body.runs[0].text = body.runs[0].text.replace("abc", "xyz")
+    r = s3.placeholders[1].text_frame.add_paragraph().add_run()
+    r.text = "Brand font"
+    r.font.name = "Proxima Nova"
+    # delete slide 4
+    sld_ids = prs.slides._sldIdLst
+    for sld in list(sld_ids):
+        if prs.slides.part.related_part(sld.rId) is s4.part:
+            prs.part.drop_rel(sld.rId)
+            sld_ids.remove(sld)
+    qa = prs.slides.add_slide(prs.slide_layouts[1])
+    qa.shapes.title.text = "Q&A"
+    raw = os.path.join(tmp, "raw.pptx")
+    prs.save(raw)
+
+    clip = os.path.join(tmp, "clip2.mp4")
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=25:duration=3",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", clip], check=True)
+    out = os.path.join(out_dir, name)
+    with zipfile.ZipFile(raw) as zin, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename.startswith("ppt/media/") and item.filename.endswith(".mp4"):
+                data = open(clip, "rb").read()
+            zout.writestr(item, data)
+    return out

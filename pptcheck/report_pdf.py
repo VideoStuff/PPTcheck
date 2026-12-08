@@ -173,6 +173,87 @@ def items_to_check(r: dict) -> list[str]:
 
 
 # --------------------------------------------------------------------------- #
+# Deck Diff
+# --------------------------------------------------------------------------- #
+
+def _when(iso: str | None) -> str:
+    try:
+        return _dt.datetime.fromisoformat(iso).strftime("%b %d %H:%M").replace(" 0", " ")
+    except (TypeError, ValueError):
+        return iso or "?"
+
+
+def changes_label(r: dict) -> str:
+    """Short "changes since last scan" text for the overview table."""
+    dd = r.get("deck_diff") or {}
+    d = dd.get("diff")
+    if r.get("error") or dd.get("disabled") or not dd:
+        return "—"
+    if not d:
+        return "First scan"
+    if d["status"] == "identical":
+        return "No changes"
+    if d["status"] == "resaved":
+        return "No visible changes"
+    return d["headline"]
+
+
+def _deck_diff(r: dict, st) -> list:
+    dd = r.get("deck_diff") or {}
+    d = dd.get("diff")
+    if not d:
+        return []
+    flow: list = [Paragraph("Changes since the last scan (Deck Diff)", st["h2"]),
+                  _p(f"Compared with {d['old'].get('file_name')}, scanned {_when(d['old'].get('scanned_at'))}.", st["meta"])]
+    if d["status"] in ("identical", "resaved"):
+        flow.append(_p("✓ No changes." if d["status"] == "identical"
+                       else "✓ Re-saved, but no slide, video or font changed.", st["ok"]))
+        return flow
+    flow.append(_p(d["headline"], st["body"]))
+    if d.get("attention"):
+        box = [Paragraph(escape(a), st["bullet"], bulletText="!") for a in d["attention"]]
+        t = Table([[box]], colWidths=[7.1 * inch])
+        t.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, -1), WARN_BG),
+                               ("LEFTPADDING", (0, 0), (-1, -1), 6), ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+                               ("TOPPADDING", (0, 0), (-1, -1), 5), ("BOTTOMPADDING", (0, 0), (-1, -1), 5)]))
+        flow += [Spacer(1, 3), t]
+    for item in d.get("deck") or []:
+        flow.append(Paragraph(escape(item), st["bullet"], bulletText="•"))
+    rows = []
+    for sl in d.get("slides") or []:
+        num = str(sl["new_number"]) if sl["new_number"] is not None else f"(was {sl['old_number']})"
+        if sl["new_number"] is not None and sl["old_number"] not in (None, sl["new_number"]):
+            num += f" (was {sl['old_number']})"
+        lines = [escape(x) for x in sl.get("details") or []]
+        for t in sl.get("text") or []:
+            if "more" in t:
+                lines.append(f"… {t['more']} more")
+                continue
+            if t.get("old") is not None:
+                lines.append(f'<font color="#b42318">− {escape(t["old"][:300])}</font>')
+            if t.get("new") is not None:
+                lines.append(f'<font color="#1f7a4d">+ {escape(t["new"][:300])}</font>')
+        rows.append([num, _p(sl.get("title") or "—", st["cell"]), sl["status"].capitalize(),
+                     ", ".join(sl.get("changes") or []) or "—", Paragraph("<br/>".join(lines) or "—", st["cell"])])
+    for v in d.get("videos") or []:
+        rows.append([", ".join(map(str, v["new_slides"] or v["old_slides"])) or "—",
+                     _p(f"Video: {v['name']}", st["cellb"]), v["status"].capitalize(), "Video",
+                     Paragraph("<br/>".join(escape(x) for x in v.get("details") or []) or "—", st["cell"])])
+    for f in d.get("fonts") or []:
+        rows.append(["—", _p(f"Font: {f['name']}", st["cellb"]), f["status"].capitalize(),
+                     "Font" + (" (needs installing)" if f.get("needs_install") and f["status"] != "removed" else ""),
+                     Paragraph("<br/>".join(escape(x) for x in f.get("details") or [] if x) or "—", st["cell"])])
+    if rows:
+        flow.append(Spacer(1, 4))
+        flow.append(_table(["Slide", "Item", "Status", "What changed", "Details"], rows,
+                           [0.75 * inch, 1.5 * inch, 0.7 * inch, 1.25 * inch, 2.9 * inch], st))
+    unchanged = (d.get("counts") or {}).get("slides_unchanged")
+    if unchanged:
+        flow.append(_p(f"{_plural(unchanged, 'slide')} unchanged.", st["meta"]))
+    return flow
+
+
+# --------------------------------------------------------------------------- #
 # Document
 # --------------------------------------------------------------------------- #
 
@@ -181,11 +262,12 @@ def _overview(reports, st):
     for r in reports:
         s = r.get("summary") or {}
         if r.get("error"):
-            rows.append([_p(r["file_name"], st["cellb"]), "Error", "—", "—", "—", "—", "—", "—"])
+            rows.append([_p(r["file_name"], st["cellb"]), "—", "Error", "—", "—", "—", "—", "—", "—"])
             continue
         vids = f"{s.get('video_count', 0)}" + (f" ({s.get('total_video_size_mb')} MB)" if s.get("video_count") else "")
         rows.append([
             _p(r["file_name"], st["cellb"]),
+            _p(changes_label(r), st["cell"]),
             str(r.get("slide_count", 0)),
             (lambda z: f"{z['text'].split(' (')[0]} · {z['aspect_ratio']}" if z else "—")(r.get("slide_size")),
             vids,
@@ -194,8 +276,8 @@ def _overview(reports, st):
             ", ".join(s.get("fonts_to_install") or []) or "—",
             str(len(items_to_check(r))),
         ])
-    widths = [1.55 * inch, 0.5 * inch, 1.05 * inch, 0.8 * inch, 0.8 * inch, 1.0 * inch, 1.1 * inch, 0.5 * inch]
-    return _table(["Presentation", "Slides", "Slide size", "Videos", "Transitions", "Add-ins",
+    widths = [1.2 * inch, 1.25 * inch, 0.48 * inch, 0.85 * inch, 0.62 * inch, 0.8 * inch, 0.75 * inch, 0.85 * inch, 0.48 * inch]
+    return _table(["Presentation", "Changes since last scan", "Slides", "Slide size", "Videos", "Transitions", "Add-ins",
                    "Fonts to install", "Items"], rows, widths, st)
 
 
@@ -240,6 +322,8 @@ def _presentation(r, st) -> list:
         flow.append(t)
     else:
         flow.append(_p("✓ Nothing to check — no non-standard fonts, add-ins or media problems found.", st["ok"]))
+
+    flow += _deck_diff(r, st)
 
     # Videos
     videos = r.get("videos") or []

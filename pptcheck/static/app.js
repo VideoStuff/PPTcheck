@@ -42,6 +42,24 @@
     else { el.textContent = "Video engine missing — duration/FPS unavailable"; el.className = "pill bad"; }
   });
 
+  // ------------------------------------------------------------------ scan history (Deck Diff)
+  function showHistoryInfo(info) {
+    if (!info) return;
+    $("#historyOn").checked = !!info.enabled;
+    $("#historyCount").textContent = info.count ? `${info.count} earlier scan${info.count === 1 ? "" : "s"} remembered` : "";
+    $("#historyCount").title = `Stored in: ${info.folder}`;
+    $("#forgetHistory").disabled = !info.count;
+  }
+  bridgeReady.then(async () => showHistoryInfo(await api.history_info()));
+  $("#historyOn").onchange = async (e) => { await bridgeReady; showHistoryInfo(await api.set_history_enabled(e.target.checked)); };
+  $("#forgetHistory").onclick = async () => {
+    await bridgeReady;
+    if (!confirm("Forget all earlier scans? Deck Diff will treat the next scan of every deck as the first one.")) return;
+    const info = await api.clear_history();
+    showHistoryInfo(info);
+    toast(`Scan history cleared (${info.deleted} scan${info.deleted === 1 ? "" : "s"} forgotten).`, "ok");
+  };
+
   // ------------------------------------------------------------------ input
   const recursive = () => $("#recursive").checked;
 
@@ -108,6 +126,7 @@
       renderTable();
     }
     activeWorkers--;
+    if (activeWorkers === 0 && api) api.history_info().then(showHistoryInfo);
     if (activeWorkers === 0) finishBatch();
   }
 
@@ -135,6 +154,7 @@
     const data = await api.analyze(job.path, job.name);
     if (!data || data.bridge_error) throw new Error((data && data.bridge_error) || "No result");
     data._key = job.name;
+    data._path = job.path;
     return data;
   }
 
@@ -142,6 +162,51 @@
     return { _key: job.name, file_name: job.name, error: msg, slide_count: 0, hidden_slide_count: 0,
       file_size_mb: null, summary: {}, videos: [], audio: [], transitions: [], animations: [],
       addins: [], fonts: [], slides: [], warnings: [msg] };
+  }
+
+  // ------------------------------------------------------------------ Deck Diff helpers
+  const when = (iso) => {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (isNaN(d)) return iso;
+    const time = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    const today = new Date();
+    if (d.toDateString() === today.toDateString()) return `today ${time}`;
+    const y = new Date(today); y.setDate(today.getDate() - 1);
+    if (d.toDateString() === y.toDateString()) return `yesterday ${time}`;
+    return `${d.toLocaleDateString()} ${time}`;
+  };
+  // One of: none (error / not analysed), off, error, first, same, resaved, changed
+  function diffState(r) {
+    const dd = r.deck_diff;
+    if (!dd || r.error) return { kind: "none" };
+    if (dd.disabled) return { kind: "off" };
+    if (dd.error && !dd.diff) return { kind: "error", msg: dd.error };
+    if (!dd.diff) return { kind: "first" };
+    const d = dd.diff;
+    return { kind: d.status === "identical" ? "same" : d.status === "resaved" ? "resaved" : "changed", d };
+  }
+  const diffScore = (r) => {
+    const st = diffState(r);
+    if (st.kind !== "changed") return { same: 0, resaved: 0, first: -1, off: -2, none: -3, error: -3 }[st.kind];
+    const c = st.d.counts;
+    return 1 + c.slides_changed + c.slides_added + c.slides_removed + c.videos_changed + c.fonts_changed + st.d.attention.length * 100;
+  };
+  function diffCell(r) {
+    const st = diffState(r);
+    const base = st.d ? `Compared with ${st.d.old.file_name}, scanned ${when(st.d.old.scanned_at)}` : "";
+    switch (st.kind) {
+      case "first": return '<span class="tag no" title="PPTcheck has not seen an earlier version of this deck">First scan</span>';
+      case "off": return '<span class="muted">—</span>';
+      case "error": return `<span class="tag warn" title="${esc(st.msg)}">Not compared</span>`;
+      case "same": return `<span class="tag yes" title="${esc(base)}">No changes</span><div class="links">since ${esc(when(st.d.old.scanned_at))}</div>`;
+      case "resaved": return `<span class="tag yes" title="${esc(base)}">Re-saved, no visible changes</span>`;
+      case "changed": {
+        const attn = st.d.attention.length ? ` <span class="tag err" title="${esc(st.d.attention.join("\n"))}">${st.d.attention.length} to check</span>` : "";
+        return `<span class="tag warn" title="${esc(base)}">Changed</span>${attn}<div class="links">${esc(st.d.headline)}<br>vs ${esc(st.d.old.file_name)} · ${esc(when(st.d.old.scanned_at))}</div>`;
+      }
+      default: return '<span class="muted">—</span>';
+    }
   }
 
   // ------------------------------------------------------------------ table
@@ -154,6 +219,7 @@
       case "has_animations": return s.has_animations ? 1 : 0;
       case "addins_text": return (s.addins || []).join(", ");
       case "slide_size": return r.slide_size ? r.slide_size.width_in * 1000 + r.slide_size.height_in : 0;
+      case "changes": return diffScore(r);
       case "fonts_issue": return (s.fonts_to_install || []).length * 1000 + (s.font_count || 0);
       default: return r[key] ?? "";
     }
@@ -162,10 +228,17 @@
   function visibleRows() {
     const text = $("#filterText").value.trim().toLowerCase();
     const fv = $("#filterVideos").value, ft = $("#filterTrans").value, fa = $("#filterAddins").value, ff = $("#filterFonts").value;
+    const fc = $("#filterChanges").value;
     const yn = (want, has) => !want || (want === "yes") === !!has;
     const rows = [...results.values()].filter((r) => {
       const s = r.summary || {};
       if (text && !(`${r.file_name} ${(s.addins || []).join(" ")} ${(s.fonts || []).join(" ")}`.toLowerCase().includes(text))) return false;
+      if (fc) {
+        const k = diffState(r).kind;
+        if (fc === "changed" && k !== "changed") return false;
+        if (fc === "same" && k !== "same" && k !== "resaved") return false;
+        if (fc === "first" && k !== "first") return false;
+      }
       return yn(fv, s.video_count) && yn(ft, s.has_transitions) && yn(fa, (s.addins || []).length)
         && (!ff || yn(ff, (s.fonts_to_install || []).length));
     });
@@ -192,6 +265,7 @@
       const trans = s.has_transitions ? `${yes(true)} <span class="muted small-text">${esc((s.transition_types || []).join(", "))}</span>` : yes(false);
       return `<tr data-key="${esc(r._key)}">
         <td><div class="fname">${esc(r.file_name)}${status}</div></td>
+        <td>${diffCell(r)}</td>
         <td class="num">${fmt(r.slide_count)}</td>
         <td>${r.slide_size ? `${esc(r.slide_size.width_in.toFixed(2).replace(/\.?0+$/, ""))} × ${esc(r.slide_size.height_in.toFixed(2).replace(/\.?0+$/, ""))} in<div class="links">${esc(r.slide_size.width_px)} × ${esc(r.slide_size.height_px)} px · ${esc(r.slide_size.aspect_ratio)}</div>` : "—"}</td>
         <td class="num">${fmt(r.hidden_slide_count)}</td>
@@ -215,7 +289,7 @@
     if (sortKey === th.dataset.sort) sortDir = -sortDir; else { sortKey = th.dataset.sort; sortDir = 1; }
     renderTable();
   }));
-  ["#filterText", "#filterVideos", "#filterTrans", "#filterAddins", "#filterFonts"].forEach((s) => $(s).addEventListener("input", renderTable));
+  ["#filterText", "#filterVideos", "#filterTrans", "#filterAddins", "#filterFonts", "#filterChanges"].forEach((s) => $(s).addEventListener("input", renderTable));
   $("#summaryTable tbody").addEventListener("click", (e) => {
     const tr = e.target.closest("tr[data-key]");
     if (tr) openDetail(results.get(tr.dataset.key));
@@ -245,6 +319,8 @@
     const stat = (label, value) => `<div class="stat"><div class="label">${esc(label)}</div><div class="value">${esc(fmt(value))}</div></div>`;
     let html = "";
     if (r.error) html += `<div class="errbox"><strong>Could not analyse:</strong> ${esc(r.error)}</div>`;
+    // Deck Diff first: after a new version arrives, "what changed" is the first question.
+    else html += `<div class="section deckdiff" id="deckDiff">${deckDiffHtml(r)}</div>`;
     html += `<div class="stats">
       ${stat("File size", r.file_size_mb != null ? r.file_size_mb + " MB" : null)}
       ${stat("Slides", r.slide_count)}${stat("Hidden slides", r.hidden_slide_count)}
@@ -260,6 +336,7 @@
     </div>`;
     if (s.description) html += `<div class="summary-text"><strong>Summary:</strong> ${esc(s.description)}</div>`;
     if (r.warnings && r.warnings.length && !r.error) html += `<div class="warnbox">${r.warnings.map(esc).join("<br>")}</div>`;
+
 
     // Videos
     html += `<div class="section"><h3>Videos (${(r.videos || []).length})</h3>` + table(
@@ -341,6 +418,92 @@
     $("#detailBody").innerHTML = html;
     $("#detail").classList.remove("hidden");
     $("#detailBody").scrollTop = 0;
+    fillCompareMenu(r);
+  }
+
+  // ------------------------------------------------------------------ Deck Diff section
+  function deckDiffHtml(r) {
+    const st = diffState(r);
+    const dd = r.deck_diff || {};
+    let html = `<div class="diff-head"><h3>Deck Diff — what changed</h3>
+      <label class="muted">Compare with <select id="diffWith"><option value="">Loading…</option></select></label></div>`;
+    if (st.kind === "off") return html + '<p class="none">Deck Diff is turned off. Tick "Deck Diff" above the table to remember scans, or pick a file to compare with.</p>';
+    if (st.kind === "error") return html + `<p class="none">Could not compare: ${esc(st.msg)}</p>`;
+    if (st.kind === "first") return html + '<p class="none">First scan of this deck. When a new version arrives (any file name), PPTcheck will show which slides, videos and fonts changed. You can also pick another file to compare with.</p>';
+    const d = st.d;
+    const c = d.counts;
+    html += `<p class="small-text">Compared with <strong>${esc(d.old.file_name)}</strong>${d.old.scanned_at ? `, scanned ${esc(when(d.old.scanned_at))}` : ""}${d.old.path ? `<span class="links"> · ${esc(d.old.path)}</span>` : ""}</p>`;
+    if (dd.matches_earlier && !dd.manual) html += `<p class="small-text muted">This file is identical to an earlier version, <strong>${esc(dd.matches_earlier.file_name)}</strong> (scanned ${esc(when(dd.matches_earlier.scanned_at))}).</p>`;
+    if (st.kind === "same") return html + `<div class="okbox">✓ No changes. This is the same file content as the one scanned ${esc(when(d.old.scanned_at))}.</div>`;
+    if (st.kind === "resaved") return html + `<div class="okbox">✓ The file was re-saved, but no slide, video or font changed.</div>`;
+
+    const chip = (n, label, cls) => (n ? `<span class="chip ${cls}"><b>${n}</b> ${label}</span>` : "");
+    html += `<div class="chips">${chip(c.slides_changed, "changed", "warn")}${chip(c.slides_added, "added", "yes")}${chip(c.slides_removed, "removed", "err")}${chip(c.slides_moved, "moved", "info")}${chip(c.videos_changed, c.videos_changed === 1 ? "video" : "videos", "warn")}${chip(c.fonts_changed, c.fonts_changed === 1 ? "font" : "fonts", "warn")}${chip(c.slides_unchanged, "unchanged", "no")}</div>`;
+    if (d.attention.length) html += `<div class="warnbox"><strong>Check before the show:</strong><ul>${d.attention.map((a) => `<li>${esc(a)}</li>`).join("")}</ul></div>`;
+    if (d.deck.length) html += `<ul class="small-text">${d.deck.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>`;
+
+    const statusTag = { added: '<span class="tag yes">Added</span>', removed: '<span class="tag err">Removed</span>',
+      changed: '<span class="tag warn">Changed</span>', moved: '<span class="tag addin">Moved</span>', replaced: '<span class="tag warn">Replaced</span>' };
+    const textLines = (t) => t.map((x) => x.more ? `<div class="muted">… ${x.more} more</div>`
+      : (x.old != null ? `<div class="del">− ${esc(x.old)}</div>` : "") + (x.new != null ? `<div class="ins">+ ${esc(x.new)}</div>` : "")).join("");
+    if (d.slides.length) {
+      html += `<h4>Slides</h4>` + table([{ label: "Slide", num: 1 }, { label: "Title" }, { label: "Status" }, { label: "What changed" }, { label: "Details" }],
+        d.slides.map((sl) => [
+          sl.new_number == null ? `<span class="muted">was ${sl.old_number}</span>` : sl.old_number != null && sl.old_number !== sl.new_number ? `${sl.new_number}<div class="links">was ${sl.old_number}</div>` : sl.new_number,
+          esc(fmt(sl.title)), statusTag[sl.status] || esc(sl.status),
+          sl.changes.map((x) => `<span class="tag no">${esc(x)}</span>`).join("") || "—",
+          `<div class="small-text">${sl.details.map(esc).join("<br>")}</div><div class="textdiff">${textLines(sl.text)}</div>`]));
+    }
+    if (d.videos.length) {
+      html += `<h4>Videos</h4>` + table([{ label: "Video" }, { label: "Status" }, { label: "Slide(s)" }, { label: "Details" }],
+        d.videos.map((v) => [`<strong>${esc(v.name)}</strong>${v.file && v.file !== v.name ? `<div class="links">${esc(v.file)}</div>` : ""}`,
+          statusTag[v.status] || esc(v.status), esc(slideList(v.new_slides.length ? v.new_slides : v.old_slides)),
+          `<div class="small-text">${v.details.map(esc).join("<br>") || "—"}</div>`]));
+    }
+    if (d.fonts.length) {
+      html += `<h4>Fonts</h4>` + table([{ label: "Font" }, { label: "Status" }, { label: "Details" }],
+        d.fonts.map((f) => [`<strong>${esc(f.name)}</strong>`,
+          (statusTag[f.status] || esc(f.status)) + (f.needs_install && f.status !== "removed" ? ' <span class="tag err">needs installing</span>' : ""),
+          `<div class="small-text">${f.details.filter(Boolean).map(esc).join("<br>") || "—"}</div>`]));
+    }
+    return html;
+  }
+
+  // "Compare with" menu: earlier scans of this deck, plus the other files in the list.
+  async function fillCompareMenu(r) {
+    const sel = $("#diffWith");
+    if (!sel) return;
+    await bridgeReady;
+    let versions = [];
+    try { versions = await api.history_versions(clean(r), r._path || null); } catch (e) { versions = []; }
+    if (currentDetail !== r || !document.body.contains(sel)) return;
+    const others = [...results.values()].filter((x) => x !== r && !x.error);
+    const selected = (r.deck_diff && r.deck_diff.selected) || (r.deck_diff && r.deck_diff.diff && r.deck_diff.diff.old.id ? `h:${r.deck_diff.diff.old.id}` : "");
+    let opts = `<option value="">${versions.length || others.length ? "Choose a version…" : "Nothing else to compare with yet"}</option>`;
+    if (versions.length) opts += `<optgroup label="Earlier scans of this deck">${versions.map((v) =>
+      `<option value="h:${esc(v.id)}">${esc(v.file_name)} — ${esc(when(v.last_seen || v.scanned_at))}</option>`).join("")}</optgroup>`;
+    if (others.length) opts += `<optgroup label="Other files in this list">${others.map((x) =>
+      `<option value="r:${esc(x._key)}">${esc(x.file_name)}</option>`).join("")}</optgroup>`;
+    sel.innerHTML = opts;
+    if (selected && [...sel.options].some((o) => o.value === selected)) sel.value = selected;
+    sel.onchange = () => compareWith(r, sel.value);
+  }
+
+  async function compareWith(r, value) {
+    if (!value) return;
+    await bridgeReady;
+    let diff;
+    if (value.startsWith("h:")) diff = await api.compare_with_history(value.slice(2), clean(r), r._path || null);
+    else {
+      const other = results.get(value.slice(2));
+      if (!other) return;
+      diff = await api.compare_reports(clean(other), clean(r));
+    }
+    if (!diff || diff.error) { toast((diff && diff.error) || "Could not compare.", "bad"); return; }
+    r.deck_diff = { first_scan: false, diff, baseline: null, manual: true, selected: value };
+    $("#deckDiff").innerHTML = deckDiffHtml(r);
+    fillCompareMenu(r);
+    renderTable();
   }
   const closeDetail = () => { $("#detail").classList.add("hidden"); currentDetail = null; };
   document.querySelectorAll("[data-close]").forEach((el) => el.addEventListener("click", closeDetail));
@@ -349,7 +512,7 @@
   // ------------------------------------------------------------------ export
   // The app asks where to save (normal "Save as" window), writes the PDF
   // summary report on this computer, then opens it.
-  const clean = (r) => { const { _key, ...rest } = r; return rest; };
+  const clean = (r) => { const { _key, _path, ...rest } = r; return rest; };
   const safeName = (n) => baseName(n).replace(/\.[^.]+$/, "").replace(/[\\/:*?"<>|]+/g, "_").trim() || "presentation";
   const today = () => new Date().toISOString().slice(0, 10);
 

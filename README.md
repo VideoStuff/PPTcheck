@@ -20,11 +20,25 @@ folders) and reports:
 It then shows a sortable, filterable dashboard, and can save a **PDF summary report** of the
 findings.
 
+- **Deck Diff:** when a new version of a deck arrives (say `v2_FINAL_actualFINAL.pptx`, handed
+  over ten minutes before doors), PPTcheck shows **what changed since the last time it scanned
+  that deck**: which slides were edited, added, removed or moved (with the old and new text side
+  by side), which videos were swapped or re-encoded (length, resolution, FPS, codec), which
+  fonts are new, and a short **Check before the show** list. It recognises the deck even when
+  the file name and folder are different. Works on whole folders too: the batch table gets a
+  *Changes since last scan* column and filter.
+
 **Privacy:** PPTcheck is a desktop app with its own window. It reads presentations directly
 from your disk and never uploads or sends them anywhere. It has no web server and makes no
 network connections. The page shown in the window is also locked down so it *can't* make
 network requests. The only time the internet is used is when you click a font download/search
 link, which opens your normal web browser.
+
+Deck Diff remembers a short summary of each scan (slide text, checksums of pictures and videos,
+the font list; **never the presentation itself**) in a folder on this computer:
+`%LOCALAPPDATA%\PPTcheck\Scan history` on Windows,
+`~/Library/Application Support/PPTcheck/Scan history` on a Mac. Untick *Deck Diff* to stop
+remembering scans, or click **Forget scan history** to delete them all.
 
 ---
 
@@ -136,13 +150,35 @@ python -m pptcheck
    filter (for example *Add-ins: Detected*).
 4. **Click a row** to open the detailed view, which shows overview stats, the per-video table,
    transitions, animations, add-ins with their slide numbers, and a slide-by-slide breakdown.
-5. **PDF report:** **Export PDF report** (above the table) creates a PDF covering the
+5. **Deck Diff (what changed):** every scan is compared with the last scan of the same deck.
+   The table's *Changes since last scan* column shows **First scan**, **No changes**, or a
+   summary such as *3 slides changed · 1 added · 1 video changed* with a red **N to check** tag
+   for things the show crew must act on. Use the *Changes* filter to list only decks that
+   changed. In the detail view, the **Deck Diff** section (at the top) lists:
+   - **Check before the show:** replaced/new videos, new fonts that need installing, a changed
+     slide size, new add-ins, slides that were hidden or un-hidden.
+   - **Slides:** each edited, added, removed or moved slide, what kind of change it was (text,
+     pictures, video, transition, animations, speaker notes, layout, formatting/position), and
+     the old text (red, struck through) next to the new text (green).
+   - **Videos** and **Fonts** that were added, removed, replaced or changed.
+
+   The **Compare with** menu lets you compare against any earlier scan of the deck, or against
+   another file in the list (for example two copies from different people).
+
+   *How PPTcheck knows two files are the same deck:* same location; or the same name once
+   version words are removed (`Keynote v2_FINAL_actualFINAL.pptx` = `Keynote (1).pptx` =
+   `Keynote.pptx`); or many identical slides. Slides are paired by PowerPoint's internal slide
+   ID, then by identical content, then by similar text and pictures, so moved and re-ordered
+   slides are recognised.
+6. **PDF report:** **Export PDF report** (above the table) creates a PDF covering the
    presentations currently shown, so filters apply. The detail view's **Export PDF** button does
    the same for just that presentation. A normal *Save as* window asks where to save, and the
    PDF opens when it's ready. Each presentation gets an **Items to check** list (non-standard
    fonts, add-ins, missing or online videos, video formats that may not play everywhere,
    auto-advance timings, hidden slides), followed by tables of its videos, transitions, add-ins
-   and fonts, with clickable font download links.
+   and fonts, with clickable font download links. If the deck changed since its last scan, a
+   **Changes since the last scan** section lists what changed, and the overview page has a
+   *Changes since last scan* column.
 
 Files starting with `~$` are skipped automatically. PowerPoint creates these temporary lock
 files while a deck is open. `.pptm`, `.ppsx` and `.ppsm` files are accepted too, since they
@@ -154,6 +190,7 @@ them in PowerPoint and *Save As* `.pptx` first.
 ```bash
 python -m pptcheck --scan "C:\path\to\folder" --pdf report.pdf    # PDF report
 python -m pptcheck --scan "C:\path\to\folder" --out report.json  # raw data as JSON
+python -m pptcheck --diff "old.pptx" "v2_FINAL.pptx"                # what changed (Deck Diff)
 ```
 
 ---
@@ -218,20 +255,23 @@ PPTcheck/
 ├── .github/workflows/        automatic Windows/Mac builds on GitHub
 ├── requirements.txt          Python libraries
 ├── pptcheck/
-│   ├── __main__.py           starts the app (or --scan command-line mode)
+│   ├── __main__.py           starts the app (or --scan / --diff command-line mode)
 │   ├── desktop.py            the app window and the functions the interface can call
 │   ├── files.py              finding presentations in chosen/dropped folders
 │   ├── analyzer.py           opens the .pptx ZIP and reads the XML
 │   ├── media.py              video/audio measurement (MediaInfo, ffprobe fallback)
 │   ├── paths.py              finds bundled files when running as a packaged app
 │   ├── addins.py             list of known add-ins and their fingerprints
-│   ├── report_pdf.py         the PDF summary report ("Items to check" + tables)
+│   ├── diff.py               Deck Diff: compares two versions slide by slide
+│   ├── history.py            Deck Diff scan history (kept on this computer)
+│   ├── report_pdf.py         the PDF summary report ("Items to check", Deck Diff + tables)
 │   ├── assets/fonts/         DejaVu Sans font used in the PDF (free license included)
 │   ├── fonts.py              font lists (standard/Office/Google…), download links, installed-font check
 │   └── static/               the dashboard (index.html, app.js, styles.css)
 └── tests/
     ├── make_sample.py        builds a test deck with a video, Morph, Fade, Slido, …
-    └── test_analyzer.py      automated checks
+    ├── test_analyzer.py      automated checks
+    └── test_diff.py          Deck Diff checks (builds a "speaker's v2" of the test deck)
 ```
 
 ## Running the tests
